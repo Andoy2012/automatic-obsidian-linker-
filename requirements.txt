@@ -1,0 +1,17 @@
+# Core — auto-linker (obsidian_linker.py)
+numpy>=1.24.0
+sentence-transformers>=2.2.0
+torch>=2.0.0
+lancedb>=0.4.0
+pyarrow>=14.0.0
+
+# Real-time sync daemon (vault_sync.py)
+watchdog>=3.0.0
+
+# Optional — KeyBERT keyword extraction (--keybert flag)
+keybert>=0.8.0
+
+# Optional — AMD/Intel GPU acceleration on Windows (DirectML backend)
+# Enables GPU inference on the Ryzen 5 5550U Vega iGPU (and any DX12 GPU)
+# Install with: pip install torch-directml
+# torch-directml

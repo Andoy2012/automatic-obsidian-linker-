@@ -10,8 +10,8 @@ This script scans an Obsidian vault and automatically connects related notes:
    embeddings (via SentenceTransformers) to calculate content similarity between
    notes and appends a "Related Notes" section at the end of each note.
 
-Vector cache: Uses LanceDB (preferred) or SQLite as fallback for fast incremental
-embedding storage and approximate nearest-neighbor search (ANN).
+Vector cache: Uses LanceDB for fast incremental embedding storage,
+approximate nearest-neighbor search (ANN), note metadata, and full-text search.
 
 Features a full dry-run mode and a robust backup/restore mechanism for safety.
 """
@@ -23,6 +23,7 @@ import math
 import shutil
 import argparse
 import hashlib
+import time
 from collections import Counter
 from pathlib import Path
 import uuid
@@ -226,6 +227,53 @@ def is_subject_welcome_note(rel_path):
     filename = Path(rel_path).name.lower()
     return filename.startswith("1 welcome to")
 
+MEDIA_CATEGORIES = {
+    "books": {
+        "folder_segment": "media/books/books",
+        "base_link": "[[Book Search.base]]"
+    },
+    "anime": {
+        "folder_segment": "media/anime/anime",
+        "base_link": "[[Anime Search.base]]"
+    },
+    "games": {
+        "folder_segment": "media/games/games",
+        "base_link": "[[Game Search.base]]"
+    },
+    "movies": {
+        "folder_segment": "media/movies/movies",
+        "base_link": "[[Movie Search.base]]"
+    },
+    "music": {
+        "folder_segment": "media/musics/musics",
+        "base_link": "[[Music Search.base]]"
+    }
+}
+
+def get_media_base_link(vault_path, rel_path):
+    """
+    Checks if a note is a media note (e.g. books, anime, games, movies).
+    Returns the wikilink to its respective search base file if it is, otherwise None.
+    """
+    abs_path = (Path(vault_path) / rel_path).resolve()
+    abs_path_str = str(abs_path).replace('\\', '/').lower()
+    
+    for category, info in MEDIA_CATEGORIES.items():
+        if info["folder_segment"] in abs_path_str:
+            return info["base_link"]
+            
+    # For backward compatibility with old folders
+    if 'book search' in abs_path_str:
+        return "[[Book Search.base]]"
+        
+    return None
+
+def is_book_note(vault_path, rel_path):
+    """
+    Checks if a note is a book note (or any media note).
+    """
+    return get_media_base_link(vault_path, rel_path) is not None
+
 def extract_metadata(content):
     """
     Parses tags from both YAML frontmatter and inline content.
@@ -339,16 +387,16 @@ def trie_replace_mentions(text, trie_root, current_path, phrase_to_paths, curren
     result = []
     i = 0
     n = len(text)
+    text_lower = text.lower()
     
-    def is_word_char(c):
-        return c.isalnum() or c == '_'
-
     while i < n:
         # Negative lookbehind equivalent
-        if i > 0 and is_word_char(text[i - 1]):
-            result.append(text[i])
-            i += 1
-            continue
+        if i > 0:
+            prev_c = text_lower[i - 1]
+            if prev_c.isalnum() or prev_c == '_':
+                result.append(text[i])
+                i += 1
+                continue
             
         node = trie_root
         match_len = 0
@@ -356,20 +404,20 @@ def trie_replace_mentions(text, trie_root, current_path, phrase_to_paths, curren
         
         curr_idx = i
         while curr_idx < n:
-            char_lower = text[curr_idx].lower()
+            char_lower = text_lower[curr_idx]
             if char_lower not in node.children:
                 break
             node = node.children[char_lower]
             curr_idx += 1
             if node.phrase is not None:
                 # Negative lookahead equivalent
-                if curr_idx == n or not is_word_char(text[curr_idx]):
+                if curr_idx == n or not (text_lower[curr_idx].isalnum() or text_lower[curr_idx] == '_'):
                     match_len = curr_idx - i
                     matched_phrase = node.phrase
         
         if matched_phrase is not None:
             matched_text = text[i:i + match_len]
-            matched_lower = matched_text.lower()
+            matched_lower = text_lower[i:i + match_len]
             targets = phrase_to_paths.get(matched_lower, [])
             
             filtered_targets = [p for p in targets if p != current_path]
@@ -436,24 +484,39 @@ def auto_link_mentions(content, trie_root, current_path, phrase_to_paths, all_ba
 # TF-IDF (fallback similarity)
 # ---------------------------------------------------------------------------
 
-def compute_tfidf_vectors(vault_path, note_paths):
+def compute_tfidf_vectors(vault_path, note_paths, metadata_cache=None, content_hashes=None):
     """
     Calculates normalized TF-IDF vectors for all notes using pure Python.
-    Reads file contents iteratively to conserve memory.
+    Reads file contents iteratively to conserve memory, utilizing cache if available.
     """
     doc_words = {}
     df = Counter()
     
     for rel_path in note_paths:
-        content = read_note_content(vault_path, rel_path)
-        if not content:
-            continue
-        # Remove markdown tags, code blocks, etc. to clean up text for similarity matching
-        clean_text, _ = protect_content(content)
-        # Tokenize
-        words = [w for w in re.findall(r'[a-z0-9]{2,}', clean_text.lower()) if w not in STOP_WORDS]
-        doc_words[rel_path] = Counter(words)
-        for word in set(words):
+        cached_words = None
+        c_hash = content_hashes.get(rel_path) if content_hashes else None
+        
+        if metadata_cache and c_hash:
+            cached_words = metadata_cache.get_cached_tfidf(rel_path, c_hash)
+            
+        if cached_words is not None:
+            doc_words[rel_path] = cached_words
+        else:
+            content = read_note_content(vault_path, rel_path)
+            if not content:
+                continue
+            # Remove markdown tags, code blocks, etc. to clean up text for similarity matching
+            clean_text, _ = protect_content(content)
+            # Tokenize
+            words = [w for w in re.findall(r'[a-z0-9]{2,}', clean_text.lower()) if w not in STOP_WORDS]
+            word_counts = Counter(words)
+            doc_words[rel_path] = word_counts
+            
+            # Save to cache if available
+            if metadata_cache and c_hash:
+                metadata_cache.save_tfidf(rel_path, c_hash, dict(word_counts))
+                
+        for word in doc_words[rel_path]:
             df[word] += 1
             
     N = len(note_paths)
@@ -516,197 +579,508 @@ def _open_lancedb(cache_dir):
     """Open (or create) a LanceDB database in cache_dir. Returns db or None on failure."""
     try:
         import lancedb
-        db = lancedb.connect(cache_dir)
-        return db
+        return lancedb.connect(cache_dir)
     except Exception as e:
         print(f"Warning: Could not open LanceDB at '{cache_dir}': {e}", file=sys.stderr)
         return None
 
-def _ensure_lancedb_table(db, dim):
-    """
-    Opens or creates the 'embeddings' table with the correct schema.
-    Returns (table, needs_rebuild). needs_rebuild is True when the
-    table's vector dimension doesn't match dim (model changed).
-    """
-    import pyarrow as pa
 
-    schema = pa.schema([
-        pa.field("file_path", pa.utf8()),
-        pa.field("content_hash", pa.utf8()),
-        pa.field("vector", pa.list_(pa.float32(), dim)),
-    ])
+def _esc(s: str) -> str:
+    """Escape double-quotes for LanceDB filter expressions."""
+    return s.replace('"', "'")
 
-    table_names = db.table_names()
-    if "embeddings" in table_names:
-        tbl = db.open_table("embeddings")
-        # Check dimension matches; if not, drop and recreate
+
+class LanceStore:
+    """Single LanceDB-backed store for embeddings, note metadata, and full-text search.
+
+    Two tables live in the same LanceDB directory:
+      • ``embeddings`` — file_path, content_hash, vector[dim]   (dense ANN search)
+      • ``metadata``  — file_path, title, tags, content_hash, mtime, word_count,
+                        last_synced, content                    (metadata + FTS)
+
+    This replaces the previous dual SQLite + LanceDB setup so there is only one
+    store to keep consistent.
+    """
+
+    EMBED_TABLE = "embeddings"
+    META_TABLE = "metadata"
+
+    def __init__(self, cache_dir):
+        self.cache_dir = Path(cache_dir)
+        self.dim = None
+        self.db = _open_lancedb(str(self.cache_dir))
+        self._embed_tbl = None
+        self._meta_tbl = None
+
+    def _list_tables(self):
+        if self.db is None:
+            return []
         try:
-            existing_dim = tbl.schema.field("vector").type.list_size
-            if existing_dim != dim:
-                print(f"  Vector dimension changed ({existing_dim} → {dim}). Rebuilding LanceDB table...")
-                db.drop_table("embeddings")
-                tbl = db.create_table("embeddings", schema=schema)
-        except Exception as e:
-            print(f"Warning: Rebuilding LanceDB table failed: {e}", file=sys.stderr)
-        return tbl
-    else:
-        return db.create_table("embeddings", schema=schema)
-
-def load_embeddings_lancedb(db, paths_set):
-    """
-    Loads all cached embeddings from LanceDB into a dict:
-      file_path -> {"content_hash": str, "vector": np.ndarray}
-    Only loads rows for paths still in the vault (paths_set).
-    Uses native PyArrow column reads — no pandas required.
-    Returns an empty dict silently on first run (table not yet created).
-    """
-    # Table won't exist on the very first run — that's normal, not an error
-    if "embeddings" not in db.table_names():
-        return {}
-    try:
-        tbl = db.open_table("embeddings")
-        arrow_tbl = tbl.to_arrow()
-        file_paths = arrow_tbl.column("file_path").to_pylist()
-        content_hashes = arrow_tbl.column("content_hash").to_pylist()
-        vectors_col = arrow_tbl.column("vector").to_pylist()
-        cache = {}
-        for fp, ch, vec in zip(file_paths, content_hashes, vectors_col):
-            if fp in paths_set:
-                cache[fp] = {
-                    "content_hash": ch,
-                    "vector": np.array(vec, dtype=np.float32),
-                }
-        return cache
-    except Exception as e:
-        print(f"Warning: Could not load LanceDB embeddings: {e}", file=sys.stderr)
-        return {}
-
-def save_embeddings_lancedb(db, records, dim):
-    """
-    Upserts a list of dicts {"file_path", "content_hash", "vector"} into LanceDB.
-    Uses merge_insert (upsert) so existing rows for unchanged files are preserved.
-    """
-    if not records:
-        return
-    try:
-        import pyarrow as pa
-        tbl = _ensure_lancedb_table(db, dim)
-
-        # Build Arrow table
-        pa_table = pa.table({
-            "file_path": pa.array([r["file_path"] for r in records], type=pa.utf8()),
-            "content_hash": pa.array([r["content_hash"] for r in records], type=pa.utf8()),
-            "vector": pa.array(
-                [r["vector"].tolist() for r in records],
-                type=pa.list_(pa.float32(), dim)
-            ),
-        })
-
-        # Upsert: delete existing rows for these paths then add new ones
-        file_paths = [r["file_path"] for r in records]
-        # Build a safe filter expression
-        quoted = [f'"{p.replace(chr(34), chr(39))}"' for p in file_paths]
-        filter_expr = "file_path IN (" + ", ".join(quoted) + ")"
-        try:
-            tbl.delete(filter_expr)
+            tl = self.db.list_tables()
         except Exception:
-            pass  # Table might be empty
-        tbl.add(pa_table)
-    except Exception as e:
-        print(f"Warning: Could not save embeddings to LanceDB: {e}", file=sys.stderr)
+            try:
+                return list(self.db.table_names())
+            except Exception:
+                return []
+        if hasattr(tl, "tables"):
+            names = tl.tables
+        elif isinstance(tl, (list, tuple)):
+            names = tl
+        else:
+            try:
+                names = list(tl)
+            except Exception:
+                names = []
+        result = []
+        for n in names:
+            if isinstance(n, str):
+                result.append(n)
+            elif hasattr(n, "name"):
+                result.append(n.name)
+            else:
+                result.append(str(n))
+        return result
 
-def delete_orphaned_lancedb(db, active_paths_set):
-    """Remove rows from LanceDB whose file_path is no longer in the vault."""
-    # Table won't exist on the very first run — nothing to clean
-    if "embeddings" not in db.table_names():
-        return
-    try:
-        tbl = db.open_table("embeddings")
-        arrow_tbl = tbl.to_arrow()
-        all_paths = arrow_tbl.column("file_path").to_pylist()
-        orphan_paths = [p for p in all_paths if p not in active_paths_set]
-        if orphan_paths:
-            quoted = [f'"{p.replace(chr(34), chr(39))}"' for p in orphan_paths]
-            filter_expr = "file_path IN (" + ", ".join(quoted) + ")"
-            tbl.delete(filter_expr)
-            print(f"  Removed {len(orphan_paths)} stale embedding(s) from cache.")
-    except Exception:
-        pass  # Ignore unexpected errors during cleanup
+    # ------------------------------------------------------------------
+    # embeddings table
+    # ------------------------------------------------------------------
+    def _create_or_open_table(self, name, schema, vector_dim):
+        """Open an existing LanceDB table, or create it if absent.
 
-def query_similar_lancedb(db, query_vector, top_k, exclude_path):
-    """
-    Uses LanceDB ANN search to find the top_k most similar notes.
-    Returns a list of (file_path, similarity_score) tuples.
-    Uses native PyArrow reads — no pandas required.
-    """
-    try:
-        tbl = db.open_table("embeddings")
-        arrow_result = (
-            tbl.search(query_vector.tolist())
-               .metric("cosine")
-               .limit(top_k + 1)  # +1 so we can skip the query note itself
-               .to_arrow()
-        )
-        file_paths = arrow_result.column("file_path").to_pylist()
-        distances = arrow_result.column("_distance").to_pylist()
-        out = []
-        for fp, dist in zip(file_paths, distances):
-            if fp == exclude_path:
-                continue
-            # LanceDB cosine metric returns distance = 1 - similarity
-            similarity = 1.0 - float(dist)
-            out.append((fp, similarity))
-            if len(out) >= top_k:
-                break
-        return out
-    except Exception as e:
-        print(f"Warning: LanceDB ANN search failed: {e}", file=sys.stderr)
-        return []
+        Falls back to removing a stale directory (left behind by a crashed
+        create) and retrying once, so a partially-written table does not wedge
+        every subsequent run.
+        """
+        # 1. Open if it already exists.
+        try:
+            tbl = self.db.open_table(name)
+            if vector_dim is not None:
+                try:
+                    if tbl.schema.field("vector").type.list_size != vector_dim:
+                        print(f"  Vector dimension changed ({tbl.schema.field('vector').type.list_size} -> {vector_dim}). Rebuilding LanceDB table...")
+                        self.db.drop_table(name)
+                        tbl = self.db.create_table(name, schema=schema)
+                except Exception as e:
+                    print(f"Warning: Rebuilding LanceDB table failed: {e}", file=sys.stderr)
+            return tbl
+        except Exception:
+            pass
 
-# ---------------------------------------------------------------------------
-# SQLite fallback cache (kept for environments without LanceDB)
-# ---------------------------------------------------------------------------
+        # 2. Create it.
+        try:
+            return self.db.create_table(name, schema=schema)
+        except Exception as e:
+            msg = str(e)
+            if "already exists" in msg:
+                import shutil
+                orphan = self.cache_dir / (name + ".lance")
+                try:
+                    if orphan.exists():
+                        shutil.rmtree(orphan, ignore_errors=True)
+                    return self.db.create_table(name, schema=schema)
+                except Exception:
+                    pass
+            # 3. Last resort: try opening again (may have been created elsewhere).
+            try:
+                return self.db.open_table(name)
+            except Exception:
+                raise
 
-def _sqlite_load_cache(cursor):
-    """Load all rows from SQLite embeddings table into a dict."""
-    cache = {}
-    try:
-        cursor.execute("SELECT file_path, content_hash, embedding FROM embeddings")
-        for file_path, content_hash, blob in cursor.fetchall():
-            cache[file_path] = {
-                "content_hash": content_hash,
-                "vector": np.frombuffer(blob, dtype=np.float32).copy(),
+    def _ensure_embed_table(self, dim):
+        if self._embed_tbl is not None:
+            return self._embed_tbl
+        if self.db is None:
+            return None
+        self.dim = dim
+        import pyarrow as pa
+        schema = pa.schema([
+            pa.field("file_path", pa.utf8()),
+            pa.field("content_hash", pa.utf8()),
+            pa.field("vector", pa.list_(pa.float32(), dim)),
+        ])
+        self._embed_tbl = self._create_or_open_table(self.EMBED_TABLE, schema, dim)
+        return self._embed_tbl
+
+    def _embed_table(self):
+        if self._embed_tbl is not None:
+            return self._embed_tbl
+        if self.db is None or self.EMBED_TABLE not in self._list_tables():
+            return None
+        self._embed_tbl = self.db.open_table(self.EMBED_TABLE)
+        return self._embed_tbl
+
+    def upsert_embedding(self, file_path, content_hash, vector):
+        dim = vector.shape[0]
+        tbl = self._ensure_embed_table(dim)
+        if tbl is None:
+            return
+        import pyarrow as pa
+        try:
+            tbl.delete(f'file_path = "{_esc(file_path)}"')
+        except Exception:
+            pass
+        row = pa.table({
+            "file_path": pa.array([file_path], type=pa.utf8()),
+            "content_hash": pa.array([content_hash], type=pa.utf8()),
+            "vector": pa.array([vector.tolist()], type=pa.list_(pa.float32(), dim)),
+        })
+        tbl.add(row)
+
+    def delete_embedding(self, file_path):
+        tbl = self._embed_table()
+        if tbl is None:
+            return
+        try:
+            tbl.delete(f'file_path = "{_esc(file_path)}"')
+        except Exception:
+            pass
+
+    def has_embedding(self, file_path, content_hash):
+        row = self._get_embed_row(file_path)
+        return row is not None and row[0] == content_hash
+
+    def get_embedding(self, file_path):
+        row = self._get_embed_row(file_path)
+        if row is None:
+            return None
+        return row[0], np.array(row[1], dtype=np.float32)
+
+    def _get_embed_row(self, file_path):
+        tbl = self._embed_table()
+        if tbl is None:
+            return None
+        try:
+            arrow = tbl.search().where(f'file_path = "{_esc(file_path)}"').to_arrow()
+            if len(arrow) == 0:
+                return None
+            return (
+                arrow.column("content_hash")[0].as_py(),
+                arrow.column("vector")[0].as_py(),
+            )
+        except Exception:
+            return None
+
+    def load_embeddings(self, paths_set=None):
+        tbl = self._embed_table()
+        if tbl is None:
+            return {}
+        try:
+            arrow_tbl = tbl.to_arrow()
+            file_paths = arrow_tbl.column("file_path").to_pylist()
+            content_hashes = arrow_tbl.column("content_hash").to_pylist()
+            vectors_col = arrow_tbl.column("vector").to_pylist()
+            cache = {}
+            for fp, ch, vec in zip(file_paths, content_hashes, vectors_col):
+                if paths_set is None or fp in paths_set:
+                    cache[fp] = {
+                        "content_hash": ch,
+                        "vector": np.array(vec, dtype=np.float32),
+                    }
+            return cache
+        except Exception as e:
+            print(f"Warning: Could not load LanceDB embeddings: {e}", file=sys.stderr)
+            return {}
+
+    def delete_orphaned_embeddings(self, active_paths_set):
+        tbl = self._embed_table()
+        if tbl is None:
+            return
+        try:
+            arrow_tbl = tbl.to_arrow()
+            all_paths = arrow_tbl.column("file_path").to_pylist()
+            orphan_paths = [p for p in all_paths if p not in active_paths_set]
+            if orphan_paths:
+                self.delete_embedding_many(orphan_paths)
+                print(f"  Removed {len(orphan_paths)} stale embedding(s) from cache.")
+        except Exception:
+            pass
+
+    def delete_embedding_many(self, paths):
+        tbl = self._embed_table()
+        if tbl is None or not paths:
+            return
+        try:
+            quoted = [_esc(p) for p in paths]
+            tbl.delete("file_path IN (" + ", ".join(quoted) + ")")
+        except Exception:
+            pass
+
+    def search_similar(self, query_vector, top_k, exclude_path):
+        tbl = self._embed_table()
+        if tbl is None:
+            return []
+        try:
+            arrow_result = (
+                tbl.search(query_vector.tolist())
+                   .metric("cosine")
+                   .limit(top_k + 1)
+                   .to_arrow()
+            )
+            file_paths = arrow_result.column("file_path").to_pylist()
+            distances = arrow_result.column("_distance").to_pylist()
+            out = []
+            for fp, dist in zip(file_paths, distances):
+                if fp == exclude_path:
+                    continue
+                out.append((fp, 1.0 - float(dist)))
+                if len(out) >= top_k:
+                    break
+            return out
+        except Exception as e:
+            print(f"Warning: LanceDB ANN search failed: {e}", file=sys.stderr)
+            return []
+
+    def ensure_embeddings_table(self, dim):
+        """Create the embeddings table for the given vector dimension if needed."""
+        return self._ensure_embed_table(dim)
+
+    def refresh_ann_index(self):
+        tbl = self._embed_table()
+        if tbl is None:
+            return
+        try:
+            n = tbl.count_rows()
+            if n >= 256:
+                dim = self.dim or tbl.schema.field("vector").type.list_size
+                tbl.create_index(
+                    metric="cosine",
+                    num_partitions=min(256, max(1, n // 40)),
+                    num_sub_vectors=min(96, dim // 4),
+                    replace=True,
+                )
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # metadata table (replaces notes_meta.db + FTS5 virtual table)
+    # ------------------------------------------------------------------
+    def _ensure_meta_table(self):
+        if self._meta_tbl is not None:
+            return self._meta_tbl
+        if self.db is None:
+            return None
+        import pyarrow as pa
+        schema = pa.schema([
+            pa.field("file_path", pa.utf8()),
+            pa.field("title", pa.utf8()),
+            pa.field("tags", pa.utf8()),
+            pa.field("content_hash", pa.utf8()),
+            pa.field("mtime", pa.float64()),
+            pa.field("word_count", pa.int32()),
+            pa.field("last_synced", pa.float64()),
+            pa.field("content", pa.utf8()),
+        ])
+        self._meta_tbl = self._create_or_open_table(self.META_TABLE, schema, None)
+        return self._meta_tbl
+
+    def _meta_table(self):
+        if self._meta_tbl is not None:
+            return self._meta_tbl
+        if self.db is None or self.META_TABLE not in self._list_tables():
+            return None
+        self._meta_tbl = self.db.open_table(self.META_TABLE)
+        return self._meta_tbl
+
+    def upsert_metadata(self, file_path, title, tags, content_hash, mtime, word_count, content):
+        tbl = self._ensure_meta_table()
+        if tbl is None:
+            return
+        import pyarrow as pa
+        if isinstance(tags, (set, list)):
+            tags_str = ",".join(sorted(tags))
+        else:
+            tags_str = tags or ""
+        now = time.time()
+        try:
+            tbl.delete(f'file_path = "{_esc(file_path)}"')
+        except Exception:
+            pass
+        row = pa.table({
+            "file_path": pa.array([file_path], type=pa.utf8()),
+            "title": pa.array([title], type=pa.utf8()),
+            "tags": pa.array([tags_str], type=pa.utf8()),
+            "content_hash": pa.array([content_hash], type=pa.utf8()),
+            "mtime": pa.array([float(mtime)], type=pa.float64()),
+            "word_count": pa.array([int(word_count)], type=pa.int32()),
+            "last_synced": pa.array([float(now)], type=pa.float64()),
+            "content": pa.array([content or ""], type=pa.utf8()),
+        })
+        tbl.add(row)
+
+    def get_metadata(self, file_path):
+        tbl = self._meta_table()
+        if tbl is None:
+            return None
+        try:
+            arrow = tbl.search().where(f'file_path = "{_esc(file_path)}"').to_arrow()
+            if len(arrow) == 0:
+                return None
+            return {
+                "title": arrow.column("title")[0].as_py(),
+                "tags": set(
+                    t.strip().lower()
+                    for t in (arrow.column("tags")[0].as_py() or "").split(",")
+                    if t.strip()
+                ),
+                "content_hash": arrow.column("content_hash")[0].as_py(),
+                "mtime": arrow.column("mtime")[0].as_py(),
+                "word_count": arrow.column("word_count")[0].as_py(),
             }
-    except Exception as e:
-        print(f"Warning: Error loading SQLite cache: {e}", file=sys.stderr)
-    return cache
+        except Exception:
+            return None
 
-def _sqlite_upsert(cursor, conn, records):
-    """Insert or replace a batch of embedding records in SQLite."""
-    try:
-        cursor.executemany(
-            "INSERT OR REPLACE INTO embeddings (file_path, content_hash, embedding) VALUES (?, ?, ?)",
-            [(r["file_path"], r["content_hash"], r["vector"].tobytes()) for r in records]
-        )
-        conn.commit()
-    except Exception as e:
-        print(f"Warning: Could not save embeddings to SQLite: {e}", file=sys.stderr)
+    def delete_metadata(self, file_path):
+        tbl = self._meta_table()
+        if tbl is None:
+            return
+        try:
+            tbl.delete(f'file_path = "{_esc(file_path)}"')
+        except Exception:
+            pass
+
+    def load_metadata(self, paths_set=None):
+        tbl = self._meta_table()
+        if tbl is None:
+            return {}
+        try:
+            arrow = tbl.to_arrow()
+            rows = {}
+            for i in range(arrow.num_rows):
+                fp = arrow.column("file_path")[i].as_py()
+                if paths_set is not None and fp not in paths_set:
+                    continue
+                rows[fp] = {
+                    "title": arrow.column("title")[i].as_py(),
+                    "tags": set(
+                        t.strip().lower()
+                        for t in (arrow.column("tags")[i].as_py() or "").split(",")
+                        if t.strip()
+                    ),
+                    "content_hash": arrow.column("content_hash")[i].as_py(),
+                    "mtime": arrow.column("mtime")[i].as_py(),
+                    "word_count": arrow.column("word_count")[i].as_py(),
+                }
+            return rows
+        except Exception:
+            return {}
+
+    def ensure_fts_index(self):
+        tbl = self._meta_table()
+        if tbl is None:
+            return
+        try:
+            from lancedb.index import FTS
+            tbl.create_index("content", config=FTS())
+        except Exception:
+            pass
+
+    def full_text_search(self, query, top_k):
+        tbl = self._meta_table()
+        if tbl is None:
+            return []
+        try:
+            results = tbl.search(query, query_type="fts").limit(top_k * 3).to_list()
+        except Exception as e:
+            print(f"Warning: LanceDB full-text search failed: {e}", file=sys.stderr)
+            return []
+        if not results:
+            return []
+        out = [(r.get("file_path"), r.get("_score", 0.0)) for r in results]
+        if len(out) == 1:
+            return [(out[0][0], 1.0)]
+        scores = [s for _, s in out]
+        lo, hi = min(scores), max(scores)
+        spread = hi - lo
+        if spread < 1e-9:
+            return [(fp, 1.0) for fp, _ in out]
+        return [(fp, (s - lo) / spread) for fp, s in out]
+
+    def close(self):
+        self._embed_tbl = None
+        self._meta_tbl = None
+        self.db = None
+
+class MetadataCache:
+    """LanceDB-backed cache for note metadata (replaces notes_meta.db).
+
+    TF-IDF term frequencies stay in memory only, matching the migration plan.
+    """
+
+    def __init__(self, vault_path):
+        self.vault_path = Path(vault_path).resolve()
+        self.cache_dir = self.vault_path / ".obsidian-linker"
+        self.lance_dir = self.cache_dir / "lance_vectors"
+        self.store = None
+        self.enabled = False
+        try:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            self.store = LanceStore(self.lance_dir)
+            self.enabled = True
+            self._tfidf_cache = {}
+        except Exception as e:
+            print(f"Warning: Could not initialize metadata cache: {e}", file=sys.stderr)
+
+    def get_cached_metadata(self, rel_path, disk_mtime):
+        if not self.enabled:
+            return None
+        meta = self.store.get_metadata(rel_path)
+        if meta and abs(meta["mtime"] - disk_mtime) < 0.5:
+            return {
+                "tags": meta["tags"],
+                "content_hash": meta["content_hash"],
+            }
+        return None
+
+    def get_cached_tfidf(self, rel_path, content_hash):
+        if not self.enabled:
+            return None
+        tf_json = self._tfidf_cache.get((rel_path, content_hash))
+        if tf_json:
+            try:
+                import json
+                return Counter(json.loads(tf_json))
+            except Exception:
+                pass
+        return None
+
+    def save_metadata(self, rel_path, title, tags, content_hash, disk_mtime, word_count, content=None):
+        if not self.enabled:
+            return
+        try:
+            self.store.upsert_metadata(rel_path, title, tags, content_hash, disk_mtime, word_count, content)
+        except Exception as e:
+            print(f"Warning: Error saving metadata cache for {rel_path}: {e}", file=sys.stderr)
+
+    def save_tfidf(self, rel_path, content_hash, term_frequencies):
+        if not self.enabled:
+            return
+        try:
+            import json
+            self._tfidf_cache[(rel_path, content_hash)] = json.dumps(term_frequencies)
+        except Exception as e:
+            print(f"Warning: Error saving TF-IDF cache for {rel_path}: {e}", file=sys.stderr)
+
+    def close(self):
+        if self.store is not None:
+            try:
+                self.store.close()
+            except Exception:
+                pass
 
 # ---------------------------------------------------------------------------
 # Main similarity computation (LanceDB-powered)
 # ---------------------------------------------------------------------------
 
-def compute_similarity_vectors(note_paths, vault_path, force_tfidf=False):
+def compute_similarity_vectors(note_paths, vault_path, force_tfidf=False, batch_size=64, content_hashes=None):
     """
     Computes similarity vectors. Uses SentenceTransformers if available and not forced to TF-IDF.
     Reads and hashes file contents iteratively to minimize memory footprint.
 
-    Cache strategy (fastest first):
-      1. LanceDB  — columnar Lance format, supports ANN index
-      2. SQLite   — blob-based, brute-force search (legacy fallback)
-      3. No cache — compute fresh every run
+    Cache strategy:
+      1. LanceDB  — single store holding embeddings + note metadata, with ANN index
+      2. No cache — compute fresh every run (when LanceDB is unavailable)
 
-    Returns (vectors_dict, is_dense_flag).
+    Returns (vectors_dict, is_dense_flag, used_lancedb).
     """
     if not (HAS_SENTENCE_TRANSFORMERS and not force_tfidf):
         if not force_tfidf:
@@ -715,12 +1089,41 @@ def compute_similarity_vectors(note_paths, vault_path, force_tfidf=False):
             print("  pip install sentence-transformers\n")
         else:
             print("Forcing keyword-based similarity (TF-IDF)...")
-        return compute_tfidf_vectors(vault_path, note_paths), False
+        return compute_tfidf_vectors(vault_path, note_paths, None, content_hashes), False, False
 
     # ------------------------------------------------------------------ #
     #  SentenceTransformers path                                           #
     # ------------------------------------------------------------------ #
     print("SentenceTransformers detected! Preparing semantic vector embeddings...")
+
+    # Auto-detect the best available device: CUDA GPU > Apple MPS > DirectML (AMD/Intel) > CPU
+    device = "cpu"
+    try:
+        import torch
+        if torch.cuda.is_available():
+            device = "cuda"
+            print(f"  GPU detected (CUDA): using {torch.cuda.get_device_name(0)} for fast encoding.")
+        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            device = "mps"
+            print("  Apple Silicon GPU (MPS) detected: using it for fast encoding.")
+        else:
+            # Try DirectML — works on AMD/Intel integrated & discrete GPUs on Windows
+            # via the torch-directml package (pip install torch-directml)
+            try:
+                import torch_directml
+                device = torch_directml.device()
+                gpu_name = torch_directml.device_name(torch_directml.default_device())
+                print(f"  DirectML GPU detected: using '{gpu_name}' for fast encoding.")
+                print("  (DirectML via torch-directml — AMD/Intel GPU acceleration on Windows)")
+            except Exception:
+                print("  No GPU detected - encoding on CPU. This may be slow for large vaults.")
+                print("  Tip: for AMD/Intel GPU acceleration on Windows, run:")
+                print("       pip install torch-directml")
+    except ImportError:
+        print("  Warning: torch not importable directly; defaulting to CPU.", file=sys.stderr)
+
+    # Batch size controls how many documents are encoded at once.
+    # Lower values use less memory; higher values are faster on GPU.
 
     cache_dir = Path(vault_path) / ".obsidian-linker"
     try:
@@ -731,46 +1134,19 @@ def compute_similarity_vectors(note_paths, vault_path, force_tfidf=False):
     paths_set = set(note_paths)
     vectors = {}
 
-    # ---- Choose cache backend ---- #
-    lance_db = None
-    sqlite_conn = None
-    sqlite_cursor = None
-    use_lancedb = False
-    use_sqlite = False
-
-    if HAS_LANCEDB:
-        lance_db = _open_lancedb(str(cache_dir / "lance_vectors"))
-        if lance_db is not None:
-            use_lancedb = True
-            print("  Using LanceDB vector cache.")
-    
-    if not use_lancedb:
-        # Fall back to SQLite
-        try:
-            import sqlite3
-            sqlite_path = cache_dir / "embeddings_cache.db"
-            sqlite_conn = sqlite3.connect(sqlite_path)
-            sqlite_cursor = sqlite_conn.cursor()
-            sqlite_cursor.execute("""
-                CREATE TABLE IF NOT EXISTS embeddings (
-                    file_path TEXT PRIMARY KEY,
-                    content_hash TEXT,
-                    embedding BLOB
-                )
-            """)
-            sqlite_conn.commit()
-            use_sqlite = True
-            print("  Using SQLite embedding cache (install lancedb for faster ANN search).")
-        except Exception as e:
-            print(f"Warning: Could not initialize SQLite cache: {e}. Running without cache.", file=sys.stderr)
+    # ---- Single LanceDB store (embeddings + metadata) ---- #
+    store = LanceStore(cache_dir / "lance_vectors")
+    use_lancedb = HAS_LANCEDB and store.db is not None
+    if use_lancedb:
+        print(f"  Using LanceDB vector cache ({len(note_paths)} notes).")
+    else:
+        print("  Warning: LanceDB not available — embeddings will be computed but not cached.")
 
     # ---- Load cached embeddings ---- #
     cache_data = {}
     if use_lancedb:
-        delete_orphaned_lancedb(lance_db, paths_set)
-        cache_data = load_embeddings_lancedb(lance_db, paths_set)
-    elif use_sqlite:
-        cache_data = _sqlite_load_cache(sqlite_cursor)
+        store.delete_orphaned_embeddings(paths_set)
+        cache_data = store.load_embeddings(paths_set)
 
     # ---- Determine which notes need (re-)embedding ---- #
     to_compute_paths = []
@@ -778,24 +1154,46 @@ def compute_similarity_vectors(note_paths, vault_path, force_tfidf=False):
     hashes = {}
 
     for p in note_paths:
-        content = read_note_content(vault_path, p)
-        text = prepare_text_for_embedding(p, content)
-        h = _content_hash(text)
+        h = content_hashes.get(p) if content_hashes else None
+        text = None
+        if h is None:
+            content = read_note_content(vault_path, p)
+            text = prepare_text_for_embedding(p, content)
+            h = _content_hash(text)
+            
         hashes[p] = h
         if p in cache_data and cache_data[p]["content_hash"] == h:
             vectors[p] = cache_data[p]["vector"]
         else:
+            if text is None:
+                content = read_note_content(vault_path, p)
+                text = prepare_text_for_embedding(p, content)
             to_compute_paths.append(p)
             to_compute_docs.append(text)
+
+    cache_hits = len(note_paths) - len(to_compute_paths)
+    if cache_hits > 0:
+        print(f"  Cache hit: {cache_hits}/{len(note_paths)} notes loaded from cache (skipping re-embedding).")
 
     # ---- Compute missing embeddings ---- #
     new_records = []
     if to_compute_paths:
-        print(f"  Computing semantic embeddings for {len(to_compute_paths)} new/modified note(s)...")
+        print(f"  Encoding {len(to_compute_paths)} new/modified note(s) on {device.upper()} (batch_size={batch_size})...")
         try:
             from sentence_transformers import SentenceTransformer
-            model = SentenceTransformer(EMBEDDING_MODEL)
-            embeddings = model.encode(to_compute_docs, show_progress_bar=True)
+            try:
+                model = SentenceTransformer(EMBEDDING_MODEL, device=device, local_files_only=True)
+            except Exception:
+                model = SentenceTransformer(EMBEDDING_MODEL, device=device)
+            # normalize_embeddings=True: the model returns pre-normalized unit vectors,
+            # so cosine similarity == dot product (no extra L2 pass needed).
+            embeddings = model.encode(
+                to_compute_docs,
+                batch_size=batch_size,
+                show_progress_bar=True,
+                normalize_embeddings=True,
+                convert_to_numpy=True,
+            )
 
             for i, p in enumerate(to_compute_paths):
                 emb = embeddings[i].astype(np.float32)
@@ -807,53 +1205,26 @@ def compute_similarity_vectors(note_paths, vault_path, force_tfidf=False):
                 })
         except Exception as e:
             print(f"Error computing embeddings: {e}. Falling back to TF-IDF.", file=sys.stderr)
-            # Clean up connections
-            if use_sqlite and sqlite_conn:
-                try: sqlite_conn.close()
-                except Exception: pass
-            return compute_tfidf_vectors(vault_path, note_paths), False
+            return compute_tfidf_vectors(vault_path, note_paths), False, False
     else:
         print("  All notes are up-to-date in the vector cache. No new embeddings needed!")
 
     # ---- Persist new embeddings ---- #
-    if new_records:
-        dim = new_records[0]["vector"].shape[0]
-        if use_lancedb:
-            save_embeddings_lancedb(lance_db, new_records, dim)
-            # Build/refresh ANN index for fast subsequent searches
-            try:
-                tbl = lance_db.open_table("embeddings")
-                total_rows = tbl.count_rows()
-                if total_rows >= 256:
-                    print(f"  Building ANN index over {total_rows} vectors...")
-                    tbl.create_index(
-                        metric="cosine",
-                        num_partitions=min(256, max(1, total_rows // 40)),
-                        num_sub_vectors=min(96, dim // 4),
-                        replace=True,
-                    )
-            except Exception:
-                pass  # IVF-PQ index creation is optional; brute-force still works
-        elif use_sqlite:
-            _sqlite_upsert(sqlite_cursor, sqlite_conn, new_records)
+    if new_records and use_lancedb:
+        for rec in new_records:
+            store.upsert_embedding(rec["file_path"], rec["content_hash"], rec["vector"])
+        store.refresh_ann_index()
+    elif new_records and not use_lancedb:
+        print("  Warning: LanceDB unavailable — new embeddings are not persisted.")
 
-    # ---- Clean up SQLite orphans ---- #
-    if use_sqlite and sqlite_cursor:
-        try:
-            sqlite_cursor.execute("SELECT file_path FROM embeddings")
-            all_cached = [row[0] for row in sqlite_cursor.fetchall()]
-            orphans = [p for p in all_cached if p not in paths_set]
-            if orphans:
-                sqlite_cursor.executemany("DELETE FROM embeddings WHERE file_path = ?", [(p,) for p in orphans])
-                sqlite_conn.commit()
-        except Exception:
-            pass
-        try:
-            sqlite_conn.close()
-        except Exception:
-            pass
+    # Pre-normalize all vectors to ensure they are unit length for fast dot-product cosine similarity
+    if HAS_NUMPY:
+        for p, vec in vectors.items():
+            norm = np.linalg.norm(vec)
+            if norm > 0:
+                vectors[p] = vec / norm
 
-    return vectors, True
+    return vectors, True, use_lancedb
 
 # ---------------------------------------------------------------------------
 # Related notes section
@@ -898,8 +1269,11 @@ def backup_vault_file(vault_path, rel_path):
     backup_root = vault_dir / ".backup-linker"
     backup_root.mkdir(parents=True, exist_ok=True)
     
-    src_file = vault_dir / rel_path
-    dest_file = backup_root / rel_path
+    src_file = (vault_dir / rel_path).resolve()
+    
+    # Safely handle relative paths containing '..' to keep backup inside backup_root
+    safe_rel_path = rel_path.replace("..", "_up_")
+    dest_file = backup_root / safe_rel_path
     
     dest_file.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src_file, dest_file)
@@ -918,8 +1292,11 @@ def restore_backups(vault_path):
     for root, _, files in os.walk(backup_root):
         for file in files:
             backup_file_path = Path(root) / file
-            rel_path = backup_file_path.relative_to(backup_root)
-            dest_file_path = vault_dir / rel_path
+            rel_path = backup_file_path.relative_to(backup_root).as_posix()
+            
+            # Restore original relative path with '..'
+            orig_rel_path = rel_path.replace("_up_", "..")
+            dest_file_path = vault_dir / orig_rel_path
             
             dest_file_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(backup_file_path, dest_file_path)
@@ -943,6 +1320,8 @@ def find_similar_notes(
     threshold,
     max_related,
     lance_db=None,
+    dense_matrix=None,
+    path_to_idx=None,
 ):
     """
     Returns a list of (link_target_path, score) tuples sorted by score descending.
@@ -959,7 +1338,7 @@ def find_similar_notes(
     if use_ann:
         # Retrieve more candidates than needed so we can re-score with tag boost
         fetch_k = max(max_related * 4, 20) if max_related > 0 else len(similarity_vectors)
-        ann_results = query_similar_lancedb(lance_db, current_vector, fetch_k, rel_path)
+        ann_results = lance_db.search_similar(current_vector, fetch_k, rel_path)
 
         # Filter to candidate_paths (folder restriction)
         candidate_set = set(candidate_paths)
@@ -984,33 +1363,78 @@ def find_similar_notes(
     else:
         # Brute-force (TF-IDF or no LanceDB)
         scores = []
-        for other_path in candidate_paths:
-            if other_path == rel_path:
-                continue
-            other_vector = similarity_vectors.get(other_path)
-            if other_vector is None:
-                continue
-
-            if is_dense_embeddings:
-                dense_score = cosine_similarity_dense(current_vector, other_vector)
-                tfidf_score = cosine_similarity(
-                    tfidf_vectors.get(rel_path, {}),
-                    tfidf_vectors.get(other_path, {})
-                )
-                base_score = 0.7 * dense_score + 0.3 * tfidf_score
+        if is_dense_embeddings and HAS_NUMPY:
+            valid_candidates = []
+            if dense_matrix is not None and path_to_idx is not None:
+                candidate_indices = []
+                for other_path in candidate_paths:
+                    if other_path == rel_path:
+                        continue
+                    idx_val = path_to_idx.get(other_path)
+                    if idx_val is not None:
+                        valid_candidates.append(other_path)
+                        candidate_indices.append(idx_val)
+                if candidate_indices:
+                    matrix = dense_matrix[candidate_indices]
+                    dense_scores = np.dot(matrix, current_vector)
             else:
-                base_score = cosine_similarity(
-                    tfidf_vectors.get(rel_path, {}),
-                    tfidf_vectors.get(other_path, {})
-                )
+                candidate_vecs = []
+                for other_path in candidate_paths:
+                    if other_path == rel_path:
+                        continue
+                    other_vector = similarity_vectors.get(other_path)
+                    if other_vector is not None:
+                        valid_candidates.append(other_path)
+                        candidate_vecs.append(other_vector)
+                if valid_candidates:
+                    matrix = np.stack(candidate_vecs)
+                    dense_scores = np.dot(matrix, current_vector)
+            
+            if valid_candidates:
+                
+                for idx, other_path in enumerate(valid_candidates):
+                    dense_score = float(dense_scores[idx])
+                    tfidf_score = cosine_similarity(
+                        tfidf_vectors.get(rel_path, {}),
+                        tfidf_vectors.get(other_path, {})
+                    )
+                    base_score = 0.7 * dense_score + 0.3 * tfidf_score
+                    
+                    tags1 = note_tags.get(rel_path, set())
+                    tags2 = note_tags.get(other_path, set())
+                    boost = min(len(tags1.intersection(tags2)) * 0.05, 0.20)
+                    final_score = min(base_score + boost, 1.0)
 
-            tags1 = note_tags.get(rel_path, set())
-            tags2 = note_tags.get(other_path, set())
-            boost = min(len(tags1.intersection(tags2)) * 0.05, 0.20)
-            final_score = min(base_score + boost, 1.0)
+                    if final_score >= threshold:
+                        scores.append((other_path, final_score))
+        else:
+            for other_path in candidate_paths:
+                if other_path == rel_path:
+                    continue
+                
+                if is_dense_embeddings:
+                    other_vector = similarity_vectors.get(other_path)
+                    if other_vector is None:
+                        continue
+                    dense_score = cosine_similarity_dense(current_vector, other_vector)
+                    tfidf_score = cosine_similarity(
+                        tfidf_vectors.get(rel_path, {}),
+                        tfidf_vectors.get(other_path, {})
+                    )
+                    base_score = 0.7 * dense_score + 0.3 * tfidf_score
+                else:
+                    base_score = cosine_similarity(
+                        tfidf_vectors.get(rel_path, {}),
+                        tfidf_vectors.get(other_path, {})
+                    )
 
-            if final_score >= threshold:
-                scores.append((other_path, final_score))
+                tags1 = note_tags.get(rel_path, set())
+                tags2 = note_tags.get(other_path, set())
+                boost = min(len(tags1.intersection(tags2)) * 0.05, 0.20)
+                final_score = min(base_score + boost, 1.0)
+
+                if final_score >= threshold:
+                    scores.append((other_path, final_score))
 
     scores.sort(key=lambda x: x[1], reverse=True)
     if max_related > 0:
@@ -1041,6 +1465,8 @@ def parse_args():
     parser.add_argument("--keybert-ngram", type=int, default=3, choices=[1, 2, 3],
                         help="Maximum word length of extracted keyphrases (1 to 3, default: 3)")
     parser.add_argument("--cross-folder", action="store_true", help="Allow links and similarities to connect across different folders in the vault")
+    parser.add_argument("--batch-size", type=int, default=64,
+                        help="Batch size for SentenceTransformers encoding. Lower this (e.g. 16) if you run out of memory (default: 64)")
     return parser.parse_args()
 
 def run_keybert_extraction(vault_path, note_paths, args):
@@ -1169,6 +1595,13 @@ def process_notes(vault_path, note_paths, all_base_names, notes_by_folder, folde
     run_mentions = args.mode in ["mentions", "both"]
     run_similarity = args.mode in ["similarity", "both"]
     
+    dense_matrix = None
+    path_to_idx = None
+    if run_similarity and is_dense_embeddings and HAS_NUMPY and similarity_vectors:
+        all_paths_list = list(similarity_vectors.keys())
+        path_to_idx = {p: i for i, p in enumerate(all_paths_list)}
+        dense_matrix = np.stack([similarity_vectors[p] for p in all_paths_list])
+    
     for rel_path in note_paths:
         content = read_note_content(vault_path, rel_path)
         if not content:
@@ -1179,10 +1612,12 @@ def process_notes(vault_path, note_paths, all_base_names, notes_by_folder, folde
         mentions_added = 0
         
         is_welcome = is_subject_welcome_note(rel_path)
-        use_cross_folder = args.cross_folder and is_welcome
+        media_base_link = get_media_base_link(vault_path, rel_path)
+        is_book = media_base_link is not None
+        use_cross_folder = args.cross_folder
         
         # 1. Mentions linking
-        if run_mentions:
+        if run_mentions and not is_book:
             if not use_cross_folder:
                 folder_data = folder_linking_data.get(current_folder, {'trie_root': None, 'phrase_to_paths': {}})
                 new_content, mentions_added = auto_link_mentions(
@@ -1205,46 +1640,64 @@ def process_notes(vault_path, note_paths, all_base_names, notes_by_folder, folde
             total_mentions_added += mentions_added
             
         # 2. Similarity Related notes
-        if run_similarity and rel_path in similarity_vectors:
-            if not use_cross_folder:
-                candidate_paths = notes_by_folder.get(current_folder, [])
+        if (run_similarity or is_book) and (rel_path in similarity_vectors or is_book):
+            if is_book:
+                related_links = [media_base_link]
             else:
-                candidate_paths = note_paths
-
-            top_scores = find_similar_notes(
-                rel_path=rel_path,
-                similarity_vectors=similarity_vectors,
-                tfidf_vectors=tfidf_vectors,
-                note_tags=note_tags,
-                candidate_paths=candidate_paths,
-                is_dense_embeddings=is_dense_embeddings,
-                threshold=args.similarity_threshold,
-                max_related=args.max_related,
-                lance_db=lance_db,
-            )
-
-            related_links = []
-            pinned_titles = set()
-
-            if is_welcome and grade9_welcome_title:
-                related_links.append(f"[[{grade9_welcome_title}]]")
-                pinned_titles.add(grade9_welcome_title.lower())
-
-            welcome_note_path = folder_welcome_notes.get(current_folder)
-            if welcome_note_path and welcome_note_path != rel_path:
-                welcome_title = Path(welcome_note_path).stem
-                if welcome_title.lower() not in pinned_titles:
-                    related_links.append(f"[[{welcome_title}]]")
-                    pinned_titles.add(welcome_title.lower())
-            
-            for other_path, score in top_scores:
-                other_title = get_link_target(other_path, all_base_names, not use_cross_folder)
-                if other_title.lower() in pinned_titles:
-                    continue
-                if args.show_score:
-                    related_links.append(f"[[{other_title}]] — Similarity: {int(score * 100)}%")
+                if is_welcome:
+                    top_scores = []
                 else:
-                    related_links.append(f"[[{other_title}]]")
+                    if not use_cross_folder:
+                        candidate_paths = notes_by_folder.get(current_folder, [])
+                    else:
+                        candidate_paths = note_paths
+
+                    top_scores = find_similar_notes(
+                        rel_path=rel_path,
+                        similarity_vectors=similarity_vectors,
+                        tfidf_vectors=tfidf_vectors,
+                        note_tags=note_tags,
+                        candidate_paths=candidate_paths,
+                        is_dense_embeddings=is_dense_embeddings,
+                        threshold=args.similarity_threshold,
+                        max_related=args.max_related,
+                        lance_db=lance_db,
+                        dense_matrix=dense_matrix,
+                        path_to_idx=path_to_idx,
+                    )
+
+                related_links = []
+                pinned_titles = set()
+
+                if is_welcome and grade9_welcome_title:
+                    related_links.append(f"[[{grade9_welcome_title}]]")
+                    pinned_titles.add(grade9_welcome_title.lower())
+
+                welcome_note_path = None
+                temp_folder = current_folder
+                while temp_folder:
+                    if temp_folder in folder_welcome_notes:
+                        welcome_note_path = folder_welcome_notes[temp_folder]
+                        break
+                    parent = os.path.dirname(temp_folder)
+                    if parent == temp_folder:
+                        break
+                    temp_folder = parent
+
+                if welcome_note_path and welcome_note_path != rel_path:
+                    welcome_title = Path(welcome_note_path).stem
+                    if welcome_title.lower() not in pinned_titles:
+                        related_links.append(f"[[{welcome_title}]]")
+                        pinned_titles.add(welcome_title.lower())
+                
+                for other_path, score in top_scores:
+                    other_title = get_link_target(other_path, all_base_names, not use_cross_folder)
+                    if other_title.lower() in pinned_titles:
+                        continue
+                    if args.show_score:
+                        related_links.append(f"[[{other_title}]] — Similarity: {int(score * 100)}%")
+                    else:
+                        related_links.append(f"[[{other_title}]]")
                     
             new_content = update_related_notes_section(new_content, related_links)
             
@@ -1284,8 +1737,40 @@ def main():
     if args.folder:
         print(f"Restricting scan to subfolder: {args.folder}")
     note_paths = scan_vault(vault_path, args.exclude, args.folder)
+    
+    # Scan all sibling Media category folders (Books, Anime, Games, Movies)
+    SIBLING_MEDIA_DIRS = [
+        vault_path.parent / "Media" / "Books" / "Books",
+        vault_path.parent / "Media" / "Anime" / "Anime",
+        vault_path.parent / "Media" / "Games" / "Games",
+        vault_path.parent / "Media" / "Movies" / "Movies",
+        vault_path.parent / "Media" / "Musics" / "Musics",
+        # Legacy path for backward compatibility
+        vault_path.parent / "Media" / "Book Search" / "Books",
+    ]
+    total_sibling_count = 0
+    for sibling_dir in SIBLING_MEDIA_DIRS:
+        if sibling_dir.exists() and sibling_dir.is_dir():
+            print(f"Detected sibling media folder at: {sibling_dir}")
+            dir_count = 0
+            for root, dirs, files in os.walk(sibling_dir):
+                dirs[:] = [d for d in dirs if not d.startswith('.') and d not in ['node_modules', 'venv', 'env', '.backup-linker']]
+                for file in files:
+                    if file.endswith('.md'):
+                        file_path = Path(root) / file
+                        try:
+                            rel_path = os.path.relpath(file_path, vault_path).replace('\\', '/')
+                            if rel_path not in note_paths:
+                                note_paths.append(rel_path)
+                                dir_count += 1
+                        except ValueError:
+                            pass
+            if dir_count > 0:
+                print(f"  Added {dir_count} notes from {sibling_dir.name}.")
+                total_sibling_count += dir_count
+
     total_notes = len(note_paths)
-    print(f"Found {total_notes} notes in vault.")
+    print(f"Found {total_notes} notes in total (vault + {total_sibling_count} sibling media notes).")
 
     grade9_welcome_title = find_grade9_welcome_note(vault_path)
     if grade9_welcome_title:
@@ -1312,24 +1797,50 @@ def main():
     is_dense_embeddings = False
     lance_db = None
     
-    if run_similarity:
-        print("Extracting note tags and metadata...")
-        for p in note_paths:
-            content = read_note_content(vault_path, p)
-            note_tags[p] = extract_metadata(content)
-            
-        tfidf_vectors = compute_tfidf_vectors(vault_path, note_paths)
-        similarity_vectors, is_dense_embeddings = compute_similarity_vectors(note_paths, vault_path, args.tfidf)
+    metadata_cache = MetadataCache(vault_path)
+    try:
+        if run_similarity:
+            print("Extracting note tags and metadata...")
+            content_hashes = {}
+            for p in note_paths:
+                file_path = vault_path / p
+                disk_mtime = 0.0
+                try:
+                    disk_mtime = os.path.getmtime(file_path)
+                except OSError:
+                    pass
+                
+                cached = metadata_cache.get_cached_metadata(p, disk_mtime)
+                if cached is not None:
+                    note_tags[p] = cached["tags"]
+                    content_hashes[p] = cached["content_hash"]
+                else:
+                    content = read_note_content(vault_path, p)
+                    note_tags[p] = extract_metadata(content)
+                    text = prepare_text_for_embedding(p, content)
+                    h = _content_hash(text)
+                    content_hashes[p] = h
+                    
+                    # Save to cache
+                    title = Path(p).stem
+                    words_count = len(re.findall(r'[a-z0-9]{2,}', content.lower())) if content else 0
+                    metadata_cache.save_metadata(p, title, note_tags[p], h, disk_mtime, words_count, content)
+                
+            tfidf_vectors = compute_tfidf_vectors(vault_path, note_paths, metadata_cache, content_hashes)
+            similarity_vectors, is_dense_embeddings, used_lancedb = compute_similarity_vectors(
+                note_paths, vault_path, args.tfidf, batch_size=args.batch_size, content_hashes=content_hashes
+            )
 
-        if HAS_LANCEDB and is_dense_embeddings and not args.tfidf:
-            cache_dir = Path(vault_path) / ".obsidian-linker" / "lance_vectors"
-            lance_db = _open_lancedb(str(cache_dir))
-        
-    modified_count, total_mentions_added = process_notes(
-        vault_path, note_paths, all_base_names, notes_by_folder, folder_welcome_notes,
-        folder_linking_data, global_linking_data, note_tags, tfidf_vectors,
-        similarity_vectors, is_dense_embeddings, lance_db, grade9_welcome_title, args
-    )
+            if HAS_LANCEDB and is_dense_embeddings and used_lancedb and not args.tfidf:
+                lance_db = metadata_cache.store
+            
+        modified_count, total_mentions_added = process_notes(
+            vault_path, note_paths, all_base_names, notes_by_folder, folder_welcome_notes,
+            folder_linking_data, global_linking_data, note_tags, tfidf_vectors,
+            similarity_vectors, is_dense_embeddings, lance_db, grade9_welcome_title, args
+        )
+    finally:
+        metadata_cache.close()
     
     # Report results
     print("\n--- Processing Summary ---")
