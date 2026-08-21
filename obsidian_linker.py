@@ -4,17 +4,18 @@ Obsidian Auto-Linker and Relation Connector
 
 This script scans an Obsidian vault and automatically connects related notes:
 1. Direct Mentions Auto-linking: Scans note contents and turns plain-text mentions 
-   of other note titles into [[wikilinks]], safely ignoring code blocks, frontmatter, 
-   and existing links.
+    of other note titles into [[wikilinks]], safely ignoring code blocks, frontmatter, 
+    and existing links.
 2. Semantic Relationships: Uses a pure-Python TF-IDF engine OR dense sentence
-   embeddings (via SentenceTransformers) to calculate content similarity between
-   notes and appends a "Related Notes" section at the end of each note.
+    embeddings (via SentenceTransformers) to calculate content similarity between
+    notes and appends a "Related Notes" section at the end of each note.
 
 Vector cache: Uses LanceDB for fast incremental embedding storage,
 approximate nearest-neighbor search (ANN), note metadata, and full-text search.
 
 Features a full dry-run mode and a robust backup/restore mechanism for safety.
 """
+print("DEBUG: Script starting", flush=True)
 
 import os
 import re
@@ -29,6 +30,71 @@ from pathlib import Path
 import uuid
 
 import importlib.util
+
+# ---------------------------------------------------------------------------
+# Global in-memory caches for per‑run note data and TF‑IDF lazy computation
+# ---------------------------------------------------------------------------
+# Cache raw note content to avoid multiple disk reads per run.
+_NOTE_CACHE: dict[str, str] = {}
+# Document frequency (DF) for TF‑IDF across the whole vault.
+_TFIDF_DF: Counter = Counter()
+# Inverse document frequency (IDF) computed once after DF collection.
+_TFIDF_IDF: dict[str, float] = {}
+# Lazy TF‑IDF vectors for notes that are actually needed.
+_TFIDF_CACHE: dict[str, dict[str, float]] = {}
+
+def _preload_notes(vault_path: Path, note_paths: list[str]):
+    """Read each note once and store raw text in _NOTE_CACHE."""
+    for rel in note_paths:
+        try:
+            _NOTE_CACHE[rel] = (vault_path / rel).read_text(encoding='utf-8')
+        except Exception:
+            _NOTE_CACHE[rel] = ""
+
+def _extract_words_for_df(text: str) -> set[str]:
+    """Return the set of unique words (excluding stop words) for DF counting."""
+    clean, _ = protect_content(text)
+    words = set(w for w in re.findall(r'[a-z0-9]{2,}', clean.lower()) if w not in STOP_WORDS)
+    return words
+
+def _build_tfidf_df(vault_path: Path, note_paths: list[str]):
+    """Populate _TFIDF_DF and compute _TFIDF_IDF (L2‑normalized later)."""
+    global _TFIDF_DF, _TFIDF_IDF
+    N = len(note_paths)
+    for rel in note_paths:
+        content = _NOTE_CACHE.get(rel, "")
+        if not content:
+            continue
+        for w in _extract_words_for_df(content):
+            _TFIDF_DF[w] += 1
+    # Compute IDF (log(1 + N/(1+df))) as in original implementation
+    _TFIDF_IDF = {word: math.log(1 + (N / (1 + cnt))) for word, cnt in _TFIDF_DF.items()}
+
+def _tfidf_vector(rel_path: str) -> dict[str, float]:
+    """Return normalized TF‑IDF vector for a note, computing lazily.
+    Uses the global _TFIDF_IDF for weighting and the global cache for raw content.
+    """
+    if rel_path in _TFIDF_CACHE:
+        return _TFIDF_CACHE[rel_path]
+    # Retrieve raw content from cache; fall back to reading file if missing (should not happen)
+    raw = _NOTE_CACHE.get(rel_path)
+    if raw is None:
+        # As a safety net, read from disk
+        raw = read_note_content(Path('.'), rel_path)
+    clean, _ = protect_content(raw)
+    words = [w for w in re.findall(r'[a-z0-9]{2,}', clean.lower()) if w not in STOP_WORDS]
+    tf_counts = Counter(words)
+    # Apply IDF weighting
+    vec = {word: tf_counts[word] * _TFIDF_IDF.get(word, 0.0) for word in tf_counts}
+    # L2 normalisation
+    norm = math.sqrt(sum(v * v for v in vec.values()))
+    if norm > 0:
+        for word in vec:
+            vec[word] /= norm
+    _TFIDF_CACHE[rel_path] = vec
+    return vec
+
+
 
 try:
     import numpy as np
@@ -76,14 +142,22 @@ RELATED_NOTES_END = "<!-- END_RELATED_NOTES -->"
 
 def read_note_content(vault_path, rel_path):
     """
-    Reads note file content on-demand to minimize memory usage.
+    Reads note file content, using the global cache if available.
     """
+    # Use cached content if we have preloaded it
+    cached = _NOTE_CACHE.get(rel_path)
+    if cached is not None:
+        return cached
     file_path = Path(vault_path) / rel_path
     try:
-        return file_path.read_text(encoding='utf-8')
+        content = file_path.read_text(encoding='utf-8')
+        # Store in cache for future calls
+        _NOTE_CACHE[rel_path] = content
+        return content
     except Exception as e:
         print(f"Warning: Could not read {rel_path} - {e}", file=sys.stderr)
         return ""
+
 
 def find_grade9_welcome_note(vault_path):
     """
@@ -308,40 +382,47 @@ def extract_metadata(content):
                         t_clean = t.strip().strip('"').strip("'")
                         if t_clean:
                             tags.add(t_clean.lower())
-                            
+    
     # 2. Parse inline tags in the content (outside frontmatter)
     content_no_fm = content[len(frontmatter_match.group(0)):] if frontmatter_match else content
     content_clean, _ = protect_content(content_no_fm)
     inline_tags = re.findall(r'(?<!\S)#([a-zA-Z][a-zA-Z0-9_\-/]*)', content_clean)
     for tag in inline_tags:
         tags.add(tag.lower())
-        
+    
     return tags
+
 
 def prepare_text_for_embedding(rel_path, content):
     """
     Prepares text for deep semantic embedding by cleaning it and giving extra
     weight (repetition) to the note title and heading tags.
+    Uses cached content if available.
     """
+    # Use cached raw content if already loaded via read_note_content
+    raw = _NOTE_CACHE.get(rel_path)
+    if raw is None:
+        raw = content
     title = Path(rel_path).stem
     
     # Extract markdown headers (# Heading, ## Heading)
     headers = []
-    for line in content.splitlines():
+    for line in raw.splitlines():
         line = line.strip()
         if line.startswith('#'):
             header_text = line.lstrip('#').strip()
             if header_text:
                 headers.append(header_text)
-                
+    
     # Repeat title 3 times, repeat headers twice to weight them heavily
     weighted_text = f"{title}\n{title}\n{title}\n"
     if headers:
         weighted_text += "\n".join(headers) + "\n"
         weighted_text += "\n".join(headers) + "\n"
-        
-    clean_text, _ = protect_content(content)
+    
+    clean_text, _ = protect_content(raw)
     return weighted_text + clean_text
+
 
 def get_link_target(p, all_base_names, folder_only):
     """
@@ -710,19 +791,36 @@ class LanceStore:
         return self._embed_tbl
 
     def upsert_embedding(self, file_path, content_hash, vector):
-        dim = vector.shape[0]
+        # Backward compatibility: single upsert uses batch method
+        self.upsert_embeddings([{"file_path": file_path, "content_hash": content_hash, "vector": vector}])
+
+    def upsert_embeddings(self, records):
+        """Batch upsert a list of embedding records.
+        Each record is a dict with keys: file_path, content_hash, vector (numpy array).
+        """
+        if not records:
+            return
+        # Assume all vectors have same dimensionality
+        dim = records[0]["vector"].shape[0]
         tbl = self._ensure_embed_table(dim)
         if tbl is None:
             return
         import pyarrow as pa
+        # Delete any existing rows for these file_paths
+        paths = [r["file_path"] for r in records]
+        quoted = [_esc(p) for p in paths]
         try:
-            tbl.delete(f'file_path = "{_esc(file_path)}"')
+            tbl.delete("file_path IN (" + ", ".join(quoted) + ")")
         except Exception:
             pass
+        # Build column arrays
+        file_path_arr = pa.array([r["file_path"] for r in records], type=pa.utf8())
+        content_hash_arr = pa.array([r["content_hash"] for r in records], type=pa.utf8())
+        vector_arr = pa.array([r["vector"].tolist() for r in records], type=pa.list_(pa.float32(), dim))
         row = pa.table({
-            "file_path": pa.array([file_path], type=pa.utf8()),
-            "content_hash": pa.array([content_hash], type=pa.utf8()),
-            "vector": pa.array([vector.tolist()], type=pa.list_(pa.float32(), dim)),
+            "file_path": file_path_arr,
+            "content_hash": content_hash_arr,
+            "vector": vector_arr,
         })
         tbl.add(row)
 
@@ -886,28 +984,46 @@ class LanceStore:
         return self._meta_tbl
 
     def upsert_metadata(self, file_path, title, tags, content_hash, mtime, word_count, content):
+        # Backward compatibility: single upsert uses batch method
+        self.upsert_metadata_batch([{"file_path": file_path, "title": title, "tags": tags, "content_hash": content_hash, "mtime": mtime, "word_count": word_count, "content": content}])
+
+    def upsert_metadata_batch(self, records):
+        """Batch upsert a list of metadata records.
+        Each record is a dict with keys: file_path, title, tags, content_hash, mtime, word_count, content.
+        """
+        if not records:
+            return
         tbl = self._ensure_meta_table()
         if tbl is None:
             return
         import pyarrow as pa
-        if isinstance(tags, (set, list)):
-            tags_str = ",".join(sorted(tags))
-        else:
-            tags_str = tags or ""
-        now = time.time()
+        # Delete any existing rows for these file_paths
+        paths = [r["file_path"] for r in records]
+        quoted = [_esc(p) for p in paths]
         try:
-            tbl.delete(f'file_path = "{_esc(file_path)}"')
+            tbl.delete("file_path IN (" + ", ".join(quoted) + ")")
         except Exception:
             pass
+        # Prepare column arrays
+        file_path_arr = pa.array([r["file_path"] for r in records], type=pa.utf8())
+        title_arr = pa.array([r["title"] for r in records], type=pa.utf8())
+        # Tags stored as comma‑separated string
+        tags_arr = pa.array([",".join(sorted(r["tags"])) if isinstance(r["tags"], (set, list)) else (r["tags"] or "") for r in records], type=pa.utf8())
+        content_hash_arr = pa.array([r["content_hash"] for r in records], type=pa.utf8())
+        mtime_arr = pa.array([float(r["mtime"]) for r in records], type=pa.float64())
+        word_count_arr = pa.array([int(r["word_count"]) for r in records], type=pa.int32())
+        now = time.time()
+        last_synced_arr = pa.array([float(now) for _ in records], type=pa.float64())
+        content_arr = pa.array([r["content"] if r["content"] is not None else "" for r in records], type=pa.utf8())
         row = pa.table({
-            "file_path": pa.array([file_path], type=pa.utf8()),
-            "title": pa.array([title], type=pa.utf8()),
-            "tags": pa.array([tags_str], type=pa.utf8()),
-            "content_hash": pa.array([content_hash], type=pa.utf8()),
-            "mtime": pa.array([float(mtime)], type=pa.float64()),
-            "word_count": pa.array([int(word_count)], type=pa.int32()),
-            "last_synced": pa.array([float(now)], type=pa.float64()),
-            "content": pa.array([content or ""], type=pa.utf8()),
+            "file_path": file_path_arr,
+            "title": title_arr,
+            "tags": tags_arr,
+            "content_hash": content_hash_arr,
+            "mtime": mtime_arr,
+            "word_count": word_count_arr,
+            "last_synced": last_synced_arr,
+            "content": content_arr,
         })
         tbl.add(row)
 
@@ -1215,8 +1331,7 @@ def compute_similarity_vectors(note_paths, vault_path, force_tfidf=False, batch_
 
     # ---- Persist new embeddings ---- #
     if new_records and use_lancedb:
-        for rec in new_records:
-            store.upsert_embedding(rec["file_path"], rec["content_hash"], rec["vector"])
+        store.upsert_embeddings(new_records)
         store.refresh_ann_index()
     elif new_records and not use_lancedb:
         print("  Warning: LanceDB unavailable — new embeddings are not persisted.")
@@ -1810,38 +1925,47 @@ def main():
         if run_similarity:
             print("Extracting note tags and metadata...")
             content_hashes = {}
-            for p in note_paths:
-                file_path = vault_path / p
-                disk_mtime = 0.0
-                try:
-                    disk_mtime = os.path.getmtime(file_path)
-                except OSError:
-                    pass
-                
-                cached = metadata_cache.get_cached_metadata(p, disk_mtime)
-                if cached is not None:
-                    note_tags[p] = cached["tags"]
-                    content_hashes[p] = cached["content_hash"]
-                else:
-                    content = read_note_content(vault_path, p)
-                    note_tags[p] = extract_metadata(content)
-                    text = prepare_text_for_embedding(p, content)
-                    h = _content_hash(text)
-                    content_hashes[p] = h
-                    
-                    # Save to cache
-                    title = Path(p).stem
-                    words_count = len(re.findall(r'[a-z0-9]{2,}', content.lower())) if content else 0
-                    metadata_cache.save_metadata(p, title, note_tags[p], h, disk_mtime, words_count, content)
-                
-            tfidf_vectors = compute_tfidf_vectors(vault_path, note_paths, metadata_cache, content_hashes)
-            similarity_vectors, is_dense_embeddings, used_lancedb = compute_similarity_vectors(
-                note_paths, vault_path, args.tfidf, batch_size=args.batch_size, content_hashes=content_hashes, cache_dir_override=args.cache_dir
-            )
-
-            if HAS_LANCEDB and is_dense_embeddings and used_lancedb and not args.tfidf:
-                lance_db = metadata_cache.store
+        changed_note_paths = []
+        for p in note_paths:
+            file_path = vault_path / p
+            disk_mtime = 0.0
+            try:
+                disk_mtime = os.path.getmtime(file_path)
+            except OSError:
+                pass
             
+            cached = metadata_cache.get_cached_metadata(p, disk_mtime)
+            if cached is not None:
+                # Unchanged note – use cached tags and content hash
+                note_tags[p] = cached["tags"]
+                content_hashes[p] = cached["content_hash"]
+            else:
+                # Changed or new note – will need full processing
+                changed_note_paths.append(p)
+                content = read_note_content(vault_path, p)
+                note_tags[p] = extract_metadata(content)
+                text = prepare_text_for_embedding(p, content)
+                h = _content_hash(text)
+                content_hashes[p] = h
+                
+                # Save to cache
+                title = Path(p).stem
+                words_count = len(re.findall(r'[a-z0-9]{2,}', content.lower())) if content else 0
+                metadata_cache.save_metadata(p, title, note_tags[p], h, disk_mtime, words_count, content)
+        
+        # Preload all notes into cache and build global TF-IDF DF/IDF
+        _preload_notes(vault_path, note_paths)
+        _build_tfidf_df(vault_path, note_paths)
+        # Compute TF‑IDF vectors only for changed notes (lazy via _tfidf_vector)
+        tfidf_vectors = {p: _tfidf_vector(p) if p in changed_note_paths else {} for p in note_paths}
+        
+        similarity_vectors, is_dense_embeddings, used_lancedb = compute_similarity_vectors(
+            note_paths, vault_path, args.tfidf, batch_size=args.batch_size, content_hashes=content_hashes, cache_dir_override=args.cache_dir
+        )
+        
+        if HAS_LANCEDB and is_dense_embeddings and used_lancedb and not args.tfidf:
+            lance_db = metadata_cache.store
+        
         modified_count, total_mentions_added = process_notes(
             vault_path, note_paths, all_base_names, notes_by_folder, folder_welcome_notes,
             folder_linking_data, global_linking_data, note_tags, tfidf_vectors,
