@@ -842,10 +842,14 @@ class LanceStore:
             n = tbl.count_rows()
             if n >= 256:
                 dim = self.dim or tbl.schema.field("vector").type.list_size
+                from lancedb.index import IvfPq
                 tbl.create_index(
-                    metric="cosine",
-                    num_partitions=min(256, max(1, n // 40)),
-                    num_sub_vectors=min(96, dim // 4),
+                    "vector",
+                    config=IvfPq(
+                        distance_type="cosine",
+                        num_partitions=min(256, max(1, n // 40)),
+                        num_sub_vectors=min(96, dim // 4),
+                    ),
                     replace=True,
                 )
         except Exception:
@@ -1006,9 +1010,9 @@ class MetadataCache:
     TF-IDF term frequencies stay in memory only, matching the migration plan.
     """
 
-    def __init__(self, vault_path):
+    def __init__(self, vault_path, cache_dir_override=None):
         self.vault_path = Path(vault_path).resolve()
-        self.cache_dir = self.vault_path / ".obsidian-linker"
+        self.cache_dir = Path(cache_dir_override) if cache_dir_override else self.vault_path / ".obsidian-linker"
         self.lance_dir = self.cache_dir / "lance_vectors"
         self.store = None
         self.enabled = False
@@ -1071,7 +1075,7 @@ class MetadataCache:
 # Main similarity computation (LanceDB-powered)
 # ---------------------------------------------------------------------------
 
-def compute_similarity_vectors(note_paths, vault_path, force_tfidf=False, batch_size=64, content_hashes=None):
+def compute_similarity_vectors(note_paths, vault_path, force_tfidf=False, batch_size=64, content_hashes=None, cache_dir_override=None):
     """
     Computes similarity vectors. Uses SentenceTransformers if available and not forced to TF-IDF.
     Reads and hashes file contents iteratively to minimize memory footprint.
@@ -1125,7 +1129,7 @@ def compute_similarity_vectors(note_paths, vault_path, force_tfidf=False, batch_
     # Batch size controls how many documents are encoded at once.
     # Lower values use less memory; higher values are faster on GPU.
 
-    cache_dir = Path(vault_path) / ".obsidian-linker"
+    cache_dir = Path(cache_dir_override) if cache_dir_override else Path(vault_path) / ".obsidian-linker"
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
     except Exception as e:
@@ -1447,6 +1451,7 @@ def find_similar_notes(
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Obsidian Auto-Linker: connect related notes with wikilinks.")
+    parser.add_argument("--cache-dir", default=None, help="Directory for LanceDB cache (overrides default .obsidian-linker inside the vault)")
     parser.add_argument("-v", "--vault", default=".", help="Path to your Obsidian vault (default: current directory)")
     parser.add_argument("-d", "--dry-run", action="store_true", help="Preview changes without saving them to disk")
     parser.add_argument("--no-backup", action="store_true", help="Disable automatic backups before modifying files")
@@ -1727,12 +1732,15 @@ def process_notes(vault_path, note_paths, all_base_names, notes_by_folder, folde
 
 def main():
     args = parse_args()
+    # If cache directory not provided, default to an env var or the vault's .obsidian-linker folder
+    if not args.cache_dir:
+        args.cache_dir = os.getenv("LANCEDB_CACHE_DIR") or str(Path(args.vault).resolve() / ".obsidian-linker")
     vault_path = Path(args.vault).resolve()
     
     if args.restore:
         restore_backups(vault_path)
         return
-        
+    
     print(f"Scanning vault at: {vault_path}")
     if args.folder:
         print(f"Restricting scan to subfolder: {args.folder}")
@@ -1797,7 +1805,7 @@ def main():
     is_dense_embeddings = False
     lance_db = None
     
-    metadata_cache = MetadataCache(vault_path)
+    metadata_cache = MetadataCache(vault_path, args.cache_dir)
     try:
         if run_similarity:
             print("Extracting note tags and metadata...")
@@ -1828,7 +1836,7 @@ def main():
                 
             tfidf_vectors = compute_tfidf_vectors(vault_path, note_paths, metadata_cache, content_hashes)
             similarity_vectors, is_dense_embeddings, used_lancedb = compute_similarity_vectors(
-                note_paths, vault_path, args.tfidf, batch_size=args.batch_size, content_hashes=content_hashes
+                note_paths, vault_path, args.tfidf, batch_size=args.batch_size, content_hashes=content_hashes, cache_dir_override=args.cache_dir
             )
 
             if HAS_LANCEDB and is_dense_embeddings and used_lancedb and not args.tfidf:
